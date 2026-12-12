@@ -25,7 +25,31 @@ static void check(xa_voice_t *s, float l, float r) {
     assert(fabsf(s->right[0] - r) < 1e-5f);
 }
 
+static void test_flush(void) {
+    xa_voice_t v = {.playing=1, .callback=0x10000, .qh=XA_MAX_BUFS-1, .qn=3,
+                    .cur_pos=17.5, .loops_left=255};
+    v.q[v.qh] = (xa_buf_t){.started=1, .context=11};
+    v.q[0].context=12;
+    v.q[1].context=13;
+    flush_buffers_locked(&v);
+    assert(v.qn==1 && v.qh==XA_MAX_BUFS-1 && v.cur_pos==17.5 && v.loops_left==255);
+    assert(g_flush_cb_n==2 && g_flush_cbs[0].ctx==12 && g_flush_cbs[1].ctx==13);
+    flush_buffers_locked(&v);
+    assert(g_flush_cb_n==2);
+    v.playing=0;
+    flush_buffers_locked(&v);
+    assert(!v.qn && !v.loops_left && !v.cur_pos);
+    assert(g_flush_cb_n==3 && g_flush_cbs[2].ctx==11);
+    v.playing=1;
+    v.qn=1;
+    v.q[0].started=0;
+    flush_buffers_locked(&v);
+    assert(!v.qn && g_flush_cb_n==4 && g_flush_cbs[3].ctx==12);
+    g_flush_cb_n=0;
+}
+
 int main(void) {
+    test_flush();
     xa_voice_t *m = alloc_voice(3), *b = alloc_voice(2), *s = alloc_voice(1);
     g_master_obj = m->obj_va = 1;
     b->obj_va = 2;

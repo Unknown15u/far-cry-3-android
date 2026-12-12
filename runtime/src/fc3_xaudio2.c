@@ -766,22 +766,31 @@ static void xsv_SubmitSourceBuffer(void) {
     pthread_mutex_unlock(&g_xamu);
     RET(0, 3);
 }
-static void xsv_FlushSourceBuffers(void) {
-    xa_voice_t *v = voice_of(ARG(0));
-    pthread_mutex_lock(&g_xamu);
+static void flush_buffers_locked(xa_voice_t *v) {
     if (v) {
-        /* Per XAudio2.7 spec, FlushSourceBuffers queues OnBufferEnd for every removed buffer
-         * so DARE/Wwise releases buffer contexts and recycles/destroys finished voices. */
+        /* A running voice keeps its current buffer and playback cursor.
+         * Only removed buffers receive an early OnBufferEnd. */
+        int keep = v->playing && v->qn && v->q[v->qh].started;
         if (v->callback >= 0x10000u) {
-            for (int i = 0; i < v->qn; i++) {
+            for (int i = keep; i < v->qn; i++) {
                 xa_buf_t *b = &v->q[(v->qh + i) % XA_MAX_BUFS];
                 if (g_flush_cb_n < XA_MAX_FLUSH_CBS) {
                     g_flush_cbs[g_flush_cb_n++] = (xa_ev_cb_t){ v->callback, b->context, 4 };
                 }
             }
         }
-        v->qn = 0; v->qh = 0; v->cur_pos = 0.0; v->loops_left = 0;
+        v->qn = keep;
+        if (!keep) {
+            v->qh = 0;
+            v->cur_pos = 0.0;
+            v->loops_left = 0;
+        }
     }
+}
+static void xsv_FlushSourceBuffers(void) {
+    xa_voice_t *v = voice_of(ARG(0));
+    pthread_mutex_lock(&g_xamu);
+    flush_buffers_locked(v);
     pthread_mutex_unlock(&g_xamu);
     RET(0, 1);
 }
