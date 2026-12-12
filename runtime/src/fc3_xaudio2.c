@@ -48,7 +48,8 @@ typedef struct {
 
 typedef struct {
     uint32_t dest_obj;            /* COM guest VA of destination voice (0 = default master) */
-    int has_matrix;
+    int dst_ch; /* zero for default routing */
+    float matrix[XA_MAX_CH][XA_MAX_CH]; /* destination, source */
     int src_ch;
     float mat_l[XA_MAX_CH];       /* downmixed left gain per source channel */
     float mat_r[XA_MAX_CH];       /* downmixed right gain per source channel */
@@ -62,6 +63,8 @@ typedef struct {
     float volume;
     float freq_ratio;
     float ch_vol[XA_MAX_CH];
+    int gains_ready;
+    float left[XA_MAX_CH], right[XA_MAX_CH];
     xa_send_t sends[XA_MAX_SENDS];
     int n_sends;
     uint32_t callback;
@@ -160,59 +163,55 @@ static void init_default_matrix(xa_send_t *sd, int src_ch) {
     }
 }
 
-/* Compute effective stereo (L, R) weights per source channel across this voice's send graph. */
-static float submix_bus_gain_locked(uint32_t obj_va, int depth) {
-    if (depth > 8) return 1.0f;
-    xa_voice_t *dv = find_voice_by_obj_locked(obj_va);
-    if (!dv) return 1.0f;
-    float vol = dv->volume;
-    if (dv->kind == 3) return vol; /* master */
-    if (dv->n_sends <= 0) return vol * submix_bus_gain_locked(g_master_obj, depth + 1);
-    float acc = 0.0f;
-    for (int i = 0; i < dv->n_sends; i++) {
-        xa_send_t *sd = &dv->sends[i];
-        float m = 0.0f;
-        int nc = sd->src_ch > 0 ? sd->src_ch : 2;
-        if (nc > XA_MAX_CH) nc = XA_MAX_CH;
-        for (int s = 0; s < nc; s++) {
-            /* Use max(|L|, |R|) clamped to 1.0: an identity stereo/5.1 submix pass-through
-             * has FL=(1,0), FR=(0,1) -> gain 1.0 (averaging |L|+|R| halved every hop: 0.5^5 = -30 dB!). */
-            float g = fmaxf(fabsf(sd->mat_l[s]), fabsf(sd->mat_r[s]));
-            if (g > 1.0f) g = 1.0f;
-            if (g > m) m = g;
-        }
-        if (!sd->has_matrix) m = 1.0f;
-        acc += m * submix_bus_gain_locked(sd->dest_obj, depth + 1);
-    }
-    if (acc > 2.0f) acc = 2.0f;
-    return vol * acc;
+static void reset_gains_locked(void) {
+    for (int i = 0; i < XA_MAX_VOICES; ++i) g_voices[i].gains_ready = 0;
 }
 
-static void voice_effective_gains_locked(const xa_voice_t *v, float out_l[XA_MAX_CH], float out_r[XA_MAX_CH]) {
-    int nc = v->channels > 0 ? v->channels : 1;
-    if (nc > XA_MAX_CH) nc = XA_MAX_CH;
-    for (int s = 0; s < XA_MAX_CH; s++) { out_l[s] = 0.0f; out_r[s] = 0.0f; }
-
-    if (v->n_sends <= 0) {
-        xa_send_t def;
-        init_default_matrix(&def, nc);
-        float dg = submix_bus_gain_locked(g_master_obj, 0);
-        for (int s = 0; s < nc; s++) {
-            float cv = v->volume * v->ch_vol[s] * dg;
-            out_l[s] = def.mat_l[s] * cv;
-            out_r[s] = def.mat_r[s] * cv;
+/* Fold from the master back to each input. A scalar bus gain loses
+ * panning, channel mutes and negative coefficients. Cache only while
+ * holding g_xamu within one quantum, so shared buses are visited once. */
+static void voice_gains_locked(xa_voice_t *v, int depth) {
+    if (v->gains_ready) return;
+    memset(v->left, 0, sizeof v->left);
+    memset(v->right, 0, sizeof v->right);
+    v->gains_ready = 1;
+    int nc = v->channels > XA_MAX_CH ? XA_MAX_CH : v->channels;
+    if (v->kind == 3) {
+        xa_send_t stereo;
+        init_default_matrix(&stereo, nc);
+        memcpy(v->left, stereo.mat_l, sizeof v->left);
+        memcpy(v->right, stereo.mat_r, sizeof v->right);
+    } else {
+        for (int i = 0; i < v->n_sends; i++) {
+            const xa_send_t *sd = &v->sends[i];
+            xa_voice_t *dst = find_voice_by_obj_locked(sd->dest_obj);
+            if (!dst || depth >= 32) continue;
+            voice_gains_locked(dst, depth + 1);
+            int nd = dst->channels > XA_MAX_CH ? XA_MAX_CH : dst->channels;
+            for (int s = 0; s < nc; s++) {
+                if (sd->dst_ch) {
+                    for (int d = 0; d < nd && d < sd->dst_ch; d++) {
+                        v->left[s] += sd->matrix[d][s] * dst->left[d];
+                        v->right[s] += sd->matrix[d][s] * dst->right[d];
+                    }
+                } else if (nc == nd || (nc > 1 && nc < nd)) {
+                    v->left[s] += dst->left[s];
+                    v->right[s] += dst->right[s];
+                } else if (nd >= 2) {
+                    v->left[s] += sd->mat_l[s] * dst->left[0] + sd->mat_r[s] * dst->left[1];
+                    v->right[s] += sd->mat_l[s] * dst->right[0] + sd->mat_r[s] * dst->right[1];
+                } else if (nd == 1) {
+                    float mono = 0.5f * (sd->mat_l[s] + sd->mat_r[s]);
+                    v->left[s] += mono * dst->left[0];
+                    v->right[s] += mono * dst->right[0];
+                }
+            }
         }
-        return;
     }
-
-    for (int i = 0; i < v->n_sends; i++) {
-        const xa_send_t *sd = &v->sends[i];
-        float dg = submix_bus_gain_locked(sd->dest_obj, 0);
-        for (int s = 0; s < nc; s++) {
-            float cv = v->volume * v->ch_vol[s] * dg;
-            out_l[s] += sd->mat_l[s] * cv;
-            out_r[s] += sd->mat_r[s] * cv;
-        }
+    for (int s = 0; s < nc; s++) {
+        float gain = v->volume * v->ch_vol[s];
+        v->left[s] *= gain;
+        v->right[s] *= gain;
     }
 }
 
@@ -221,7 +220,7 @@ static void apply_send_list_locked(xa_voice_t *v, uint32_t pSendList) {
     if (!pSendList) {
         /* NULL send list in XAudio2 = default single send to mastering voice. */
         v->sends[0].dest_obj = g_master_obj;
-        v->sends[0].has_matrix = 0;
+        v->sends[0].dst_ch = 0;
         init_default_matrix(&v->sends[0], v->channels);
         v->n_sends = 1;
         return;
@@ -235,7 +234,7 @@ static void apply_send_list_locked(xa_voice_t *v, uint32_t pSendList) {
     for (uint32_t i = 0; i < cnt; i++) {
         uint32_t dest = rd32(arr + i * 8u + 4u);
         v->sends[v->n_sends].dest_obj = dest;
-        v->sends[v->n_sends].has_matrix = 0;
+        v->sends[v->n_sends].dst_ch = 0;
         init_default_matrix(&v->sends[v->n_sends], v->channels);
         v->n_sends++;
     }
@@ -398,6 +397,7 @@ static void *xa_worker_main(void *arg) {
         for (int i = 0; i < g_flush_cb_n && nev < 1024; i++)
             ev_cbs[nev++] = g_flush_cbs[i];
         g_flush_cb_n = 0;
+        reset_gains_locked();
         for (int vi = 0; vi < XA_MAX_VOICES; vi++) {
             xa_voice_t *v = &g_voices[vi];
             if (!v->used || v->kind != 1 || !v->playing || v->qn == 0) continue;
@@ -409,8 +409,8 @@ static void *xa_worker_main(void *arg) {
             if (step < 0.01) step = 0.01;
             if (step > 16.0) step = 16.0;
 
-            float eff_l[XA_MAX_CH], eff_r[XA_MAX_CH];
-            voice_effective_gains_locked(v, eff_l, eff_r);
+            voice_gains_locked(v, 0);
+            const float *eff_l = v->left, *eff_r = v->right;
             any_data = 1;
 
             int f = 0, guard = 0;
@@ -664,11 +664,17 @@ static void xv_GetChannelVolumes(void) {
     }
     RET(0, 3);
 }
+/* Keep destination rows intact until the master folds down to stereo. */
+static void set_send_matrix(xa_send_t *sd, uint32_t src, uint32_t dst, uint32_t mva) {
+    sd->src_ch = src > XA_MAX_CH ? XA_MAX_CH : src;
+    sd->dst_ch = dst > XA_MAX_CH ? XA_MAX_CH : dst;
+    memset(sd->matrix, 0, sizeof sd->matrix);
+    for (int d = 0; d < sd->dst_ch; d++)
+        for (int s = 0; s < sd->src_ch; s++)
+            sd->matrix[d][s] = u32_to_f32(rd32(mva + (d * src + s) * 4u));
+}
+
 static void xv_SetOutputMatrix(void) {
-    /* (this, pDestVoice, SrcCh, DstCh, pLevelMatrix, OperationSet)
-     * Matrix layout (row-major): pLevelMatrix[dst_ch * SrcCh + src_ch].
-     * Downmix multi-channel destinations (5.1/7.1) to stereo per-destination send without
-     * clobbering other sends on the same voice (e.g. main dry bus vs low-level reverb aux). */
     xa_voice_t *v = voice_of(ARG(0));
     uint32_t dest = ARG(1), src = ARG(2), dst = ARG(3), mva = ARG(4);
     if (v && mva && src >= 1 && dst >= 1 && src <= 16 && dst <= 16) {
@@ -690,37 +696,11 @@ static void xv_SetOutputMatrix(void) {
             sd->dest_obj = dest;
         }
         if (sd) {
-            sd->has_matrix = 1;
-            sd->src_ch = (int)(src > XA_MAX_CH ? XA_MAX_CH : src);
-            for (int s = 0; s < XA_MAX_CH; s++) { sd->mat_l[s] = 0.0f; sd->mat_r[s] = 0.0f; }
-            for (uint32_t s = 0; s < src && s < XA_MAX_CH; s++) {
-                float fl = 0.0f, fr = 0.0f;
-                for (uint32_t d = 0; d < dst; d++) {
-                    float w = u32_to_f32(rd32(mva + (d * src + s) * 4u));
-                    if (w == 0.0f) continue;
-                    if (dst == 1) {
-                        fl += w; fr += w;
-                    } else if (d == 0) {
-                        fl += w;                       /* FL */
-                    } else if (d == 1) {
-                        fr += w;                       /* FR */
-                    } else if (d == 2) {
-                        fl += w * 0.7071f; fr += w * 0.7071f; /* FC (dialogue/center) */
-                    } else if (d == 3) {
-                        fl += w * 0.5f;    fr += w * 0.5f;    /* LFE */
-                    } else if ((d & 1u) == 0) {
-                        fl += w * 0.7071f;             /* SL / BL */
-                    } else {
-                        fr += w * 0.7071f;             /* SR / BR */
-                    }
-                }
-                sd->mat_l[s] = fl;
-                sd->mat_r[s] = fr;
-            }
+            set_send_matrix(sd, src, dst, mva);
             static int mx_log = 0;
             if (mx_log++ < 16)
-                TM_INFO("[xaudio2] SetOutputMatrix(v=%08X->%08X %ux%u) s0=(%.3f,%.3f) s1=(%.3f,%.3f)",
-                        ARG(0), dest, src, dst, sd->mat_l[0], sd->mat_r[0], sd->mat_l[1], sd->mat_r[1]);
+                TM_INFO("[xaudio2] SetOutputMatrix(v=%08X->%08X %ux%u)",
+                        ARG(0), dest, src, dst);
         }
         pthread_mutex_unlock(&g_xamu);
     }
