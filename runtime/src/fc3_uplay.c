@@ -640,13 +640,13 @@ static void shim_OrbitClient_Update(void) {
 }
 static void shim_OrbitClient_StartProcess(void) { RET(0, 3); }
 static void shim_OrbitClient_StartLauncher(void) {
-    /* Mangled return type is bool (_N): returning 0 told the game the
-     * launcher failed to start, and on cold start it then never asked
-     * for the save list (Continue/Load stayed greyed, issues #3/#6),
-     * even though in-session writes still happened. Report success. */
-    TM_INFO("orbit: StartLauncher(prod=%u, a1=%u, a2=%s, a3=%s) -> 1",
+    /* Return type is bool, but true means "launcher process started":
+     * the game then exits and expects the launcher to relaunch it
+     * (verified on device: returning 1 exits immediately). False is
+     * the in-process path and must stay. */
+    TM_INFO("orbit: StartLauncher(prod=%u, a1=%u, a2=%s, a3=%s) -> 0",
             ARG(0), ARG(1), ARGS(2) ? ARGS(2) : "(null)", ARGS(3) ? ARGS(3) : "(null)");
-    RET(1, 4);
+    RET(0, 4);
 }
 static void shim_OrbitClient_GetRequestUniqueId(void) {
     pthread_mutex_lock(&g_orbit_mu);

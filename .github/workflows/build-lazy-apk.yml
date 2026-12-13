@@ -34,6 +34,16 @@ jobs:
           sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/local/share/boost
           df -h
 
+      - name: Restore persistent debug keystore (fork test builds)
+        env:
+          DEBUG_KEYSTORE_B64: ${{ secrets.DEBUG_KEYSTORE_B64 }}
+        run: |
+          if [ -n "$DEBUG_KEYSTORE_B64" ]; then
+            mkdir -p ~/.android
+            echo "$DEBUG_KEYSTORE_B64" | base64 -d > ~/.android/debug.keystore
+            echo "persistent debug keystore restored"
+          fi
+
       - name: Build clean-room Lazy JIT APK
         run: |
           chmod +x build.sh tools/build_lazy_all.sh tools/build_all.sh tools/fetch_deps.sh
