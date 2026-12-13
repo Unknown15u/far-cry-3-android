@@ -625,6 +625,8 @@ static void shim_OrbitClient_GetInstallationErrorString(void) {
     RET(empty_w, 1);
 }
 static void shim_OrbitClient_Update(void) {
+    static int s_update_calls;
+    if (s_update_calls < 5) TM_INFO("orbit: Update() call %d", ++s_update_calls);
     fc3_orbit_cb snap[ORBIT_MAX_CBS];
     int n = 0;
     pthread_mutex_lock(&g_orbit_mu);
@@ -632,11 +634,20 @@ static void shim_OrbitClient_Update(void) {
         if (g_orbit_cbs[i].used) { snap[n++] = g_orbit_cbs[i]; g_orbit_cbs[i].used = 0; }
     }
     pthread_mutex_unlock(&g_orbit_mu);
+    if (n > 0) TM_INFO("orbit: Update() delivering %d queued callback(s)", n);
     for (int i = 0; i < n; i++) orbit_invoke_listener(snap[i].listener, snap[i].nargs, snap[i].args);
     RET(0, 0);
 }
 static void shim_OrbitClient_StartProcess(void) { RET(0, 3); }
-static void shim_OrbitClient_StartLauncher(void) { TM_INFO("orbit: StartLauncher(prod=%u) -> 0", ARG(0)); RET(0, 4); }
+static void shim_OrbitClient_StartLauncher(void) {
+    /* Mangled return type is bool (_N): returning 0 told the game the
+     * launcher failed to start, and on cold start it then never asked
+     * for the save list (Continue/Load stayed greyed, issues #3/#6),
+     * even though in-session writes still happened. Report success. */
+    TM_INFO("orbit: StartLauncher(prod=%u, a1=%u, a2=%s, a3=%s) -> 1",
+            ARG(0), ARG(1), ARGS(2) ? ARGS(2) : "(null)", ARGS(3) ? ARGS(3) : "(null)");
+    RET(1, 4);
+}
 static void shim_OrbitClient_GetRequestUniqueId(void) {
     pthread_mutex_lock(&g_orbit_mu);
     uint32_t id = g_orbit_next_req_id++;
@@ -648,7 +659,10 @@ static void shim_OrbitClient_GetLoginDetails(void) {
     static uint32_t s_acc, s_usr_w, s_pwd;
     if (!s_acc) { s_acc = tm_gstrdup("offline_player"); s_usr_w = tm_gwstrdup_utf8("Player"); s_pwd = tm_gstrdup("offline"); }
     TM_INFO("orbit: GetLoginDetails(req=%u, lst=%08X)", req, lst);
-    orbit_queue_cb(lst, 4, req, s_acc, s_usr_w, s_pwd, 0);
+    /* Deliver synchronously like list/read: the campaign preview worker
+     * waits for completion without pumping Update(), so a queued login
+     * callback can stall save discovery on cold start. */
+    orbit_invoke_listener(lst, 4, (uint32_t[]){req, s_acc, s_usr_w, s_pwd});
     RET(0, 2);
 }
 /* The campaign preview worker waits for completion without pumping Update.
